@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+market_risk_monitor.py
+Canlı + son 7 günlük grafikler üzerinde son 24 saatin piyasa ve jeopolitik risk
+analizini üreten tek parça Python izleme ve analiz motoru.
+
+Kapsam:
+- Varlıklar: XAUUSD (Ons Altın), GRAM_24K, GRAM_22K, XAGUSD (Ons Gümüş),
+  GRAM_GUMUS, USDTRY, EURTRY, GBPTRY, CNYTRY (+ öncü proxy: Binance PAXGUSDT)
+- Kaynaklar: Binance, TCMB (XML + opsiyonel EVDS 3 anahtarı), Harem Altın
+  (opsiyonel lisanslı API), Fed, BoE, CBR, PBoC, ülke içi güvenilir kaynaklar,
+  BBC, TRT, Al Jazeera, Fox, CNN, CNBC ve ilgili devlet TV/resmi ajansları
+- Kategoriler: BORSA, SAVAS, NOTA_DIPLOMATIK, NOTA_KREDI, ENFLASYON, MAKRO_ETKI
+
+Gereksinim: Python 3.10+ (Opsiyonel ama önerilen: `pip install httpx`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import functools
+import html
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import statistics
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
+import hashlib
+from bisect import bisect_right
+
+try:
+    import httpx  # type: ignore
+    HAS_HTTPX = True
+except ImportError:
+    httpx = None
+    HAS_HTTPX = False
+
+
+# =============================================================================
+# 1. YAPILANDIRMA VE SABİTLER
+# =============================================================================
+
+TROY_OUNCE_GRAMS = 31.1034768
+TR_TZ = timezone(timedelta(hours=3), name="TRT")
+
+Category = Literal[
+    "BORSA",
+    "SAVAS",
+    "NOTA_DIPLOMATIK",
+    "NOTA_KREDI",
+    "ENFLASYON",
+    "MAKRO_ETKI",
+]
+
+Direction = Literal["UP", "DOWN", "MIXED"]
+
+ASSET_LABELS: Dict[str, str] = {
+    "GRAM_24K": "24 Ayar Gram Altın (TL)",
+    "GRAM_22K": "22 Ayar Gram Altın (TL)",
+    "XAUUSD": "Ons Altın (USD)",
+    "XAGUSD": "Ons Gümüş (USD)",
+    "GRAM_GUMUS": "Gram Gümüş (TL)",
+    "USDTRY": "Dolar / TL",
+    "EURTRY": "Euro / TL",
+    "GBPTRY": "İngiliz Sterlini / TL",
+    "CNYTRY": "Çin Yuanı / TL",
+}
+
+ASSET_ORDER: List[str] = [
+    "GRAM_24K",
+    "GRAM_22K",
+    "XAUUSD",
+    "XAGUSD",
+    "GRAM_GUMUS",
+    "USDTRY",
+    "EURTRY",
+    "GBPTRY",
+    "CNYTRY",
+]
+
+SENSITIVITY: Dict[str, Dict[Category, float]] = {
+    "XAUUSD":     {"SAVAS": 1.00, "NOTA_DIPLOMATIK": 0.40, "NOTA_KREDI": 0.15, "ENFLASYON": 0.70, "BORSA": 0.65, "MAKRO_ETKI": 0.95},
+    "GRAM_24K":   {"SAVAS": 1.15, "NOTA_DIPLOMATIK": 0.55, "NOTA_KREDI": 0.65, "ENFLPOLYON": 0.80, "BORSA": 0.60, "MAKRO_ETKI": 0.90},
+    "GRAM_22K":   {"SAVAS": 1.15, "NOTA_DIPLOMATIK": 0.55, "NOTA_KREDI": 0.65, "ENFLASYON": 0.80, "BORSA": 0.60, "MAKRO_ETKI": 0.90},
+    "XAGUSD":     {"SAVAS": 0.85, "NOTA_DIPLOMATIK": 0.30, "NOTA_KREDI": 0.10, "ENFLASYON": 0.65, "BORSA": 0.85, "MAKRO_ETKI": 0.80},
+    "GRAM_GUMUS": {"SAVAS": 0.95, "NOTA_DIPLOMATIK": 0.45, "NOTA_KREDI": 0.55, "ENFLASYON": 0.75, "BORSA": 0.85, "MAKRO_ETKI": 0.85},
+    "USDTRY":     {"SAVAS": 0.85, "NOTA_DIPLOMATIK": 0.70, "NOTA_KREDI": 0.95, "ENFLASYON": 0.90, "BORSA": 0.60, "MAKRO_ETKI": 1.00},
+    "EURTRY":     {"SAVAS": 0.60, "NOTA_DIPLOMATIK": 0.60, "NOTA_KREDI": 0.80, "ENFLASYON": 0.75, "BORSA": 0.45, "MAKRO_ETKI": 0.95},
+    "GBPTRY":     {"SAVAS": 0.55, "NOTA_DIPLOMATIK": 0.50, "NOTA_KREDI": 0.75, "ENFLASYON": 0.75, "BORSA": 0.50, "MAKRO_ETKI": 0.95},
+    "CNYTRY":     {"SAVAS": 0.45, "NOTA_DIPLOMATIK": 0.50, "NOTA_KREDI": 0.55, "ENFLASYON": 0.60, "BORSA": 0.65, "MAKRO_ETKI": 0.95},
+}
+
+ASSET_COUNTRY_MAP: Dict[str, set[str]] = {
+    "USDTRY": {"US", "TR"},
+    "EURTRY": {"EU", "TR"},
+    "GBPTRY": {"UK", "TR"},
+    "CNYTRY": {"CN", "TR"},
+    "GRAM_24K": {"TR", "US", "CN", "RU"},
+    "GRAM_22K": {"TR", "US", "CN", "RU"},
+    "GRAM_GUMUS": {"TR", "US", "CN", "RU"},
+    "XAUUSD": {"US", "CN", "RU", "UK"},
+    "XAGUSD": {"US", "CN", "RU"},
+}
+
+SOURCE_TRUST: Dict[str, float] = {
+    "CENTRAL_BANK_OFFICIAL": 1.00,  # Fed, TCMB, BoE, CBR, PBoC
+    "TIER1_WIRE_DOMESTIC":   0.90,  # BLS, BEA, ONS, NBS, Caixin, Reuters, AP, Interfax
+    "MARKET_DATA_FEED":      0.88,  # Binance, Bloomberg HT, Harem Altın, Bigpara
+    "GLOBAL_MEDIA":          0.80,  # BBC, Al Jazeera, CNBC, Fox, CNN
+    "STATE_TV_AGENCY":       0.65,  # TRT, CGTN, RT, TASS, RIA, Xinhua, VOA/PBS
+}
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (compatible; MarketRiskMonitor/1.0; "
+    "+https://example.local/risk-monitor)"
+)
+
+
+# =============================================================================
+# 2. VERİ MODELLERİ
+# =============================================================================
+
+@dataclass(frozen=True)
+class FeedConfig:
+    name: str
+    url: str
+    source_type: str      # SOURCE_TRUST anahtarı
+    source_block: str     # "OFFICIAL" | "WESTERN" | "TR_MENA" | "RU_CN"
+    default_country: str  # "TR" | "US" | "CN" | "RU" | "UK" | "EU" | "GLOBAL"
+    lang: str = "en"
+    note: str = ""
+
+
+@dataclass
+class PriceBar:
+    ts: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    source: str = ""
+
+
+@dataclass
+class RawNewsItem:
+    ts: datetime
+    title: str
+    summary: str
+    url: str
+    feed: FeedConfig
+
+
+@dataclass
+class NewsEvent:
+    cluster_id: str
+    first_ts: datetime
+    last_ts: datetime
+    category: Category
+    direction: Direction
+    severity: float
+    countries: List[str]
+    source_blocks: List[str]
+    source_types: List[str]
+    sources: List[str]
+    headline: str
+    urls: List[str] = field(default_factory=list)
+    unverified_bias: bool = False
+    lexical_vec: Dict[str, float] = field(default_factory=dict, repr=False)
+
+
+# =============================================================================
+# 3. KAYNAK LİSTESİ (MERKEZ BANKALARI, MEDYA, DEVLET TV, PİYASA HABERLERİ)
+# =============================================================================
+
+def _gnews_rss(query: str, hl: str = "en-US", gl: str = "US", ceid: str = "US:en") -> str:
+    """Açık/güncel RSS sağlamayan kaynaklar için Google News RSS sorgu filtresi."""
+    q = urllib.parse.quote(query)
+    return f"https://news.google.com/rss/search?q={q}&hl={hl}&gl={gl}&ceid={ceid}"
+
+
+def build_default_feeds() -> List[FeedConfig]:
+    """
+    Not: Bazı yayın kuruluşlarının RSS uç noktaları zamanla taşınabilir veya
+    bölgesel kısıtlama uygulayabilir; erişilemeyen beslemeler akışı durdurmaz,
+    dashboard üzerinde kaynak sağlığı bölümünde raporlanır.
+    """
+    return [
+        # --- Resmi Merkez Bankaları ---
+        FeedConfig(
+            name="Fed_FOMC",
+            url="https://www.federalreserve.gov/feeds/press_monetary.xml",
+            source_type="CENTRAL_BANK_OFFICIAL",
+            source_block="OFFICIAL",
+            default_country="US",
+            lang="en",
+        ),
+        FeedConfig(
+            name="BoE_News",
+            url="https://www.bankofengland.co.uk/rss/news",
+            source_type="CENTRAL_BANK_OFFICIAL",
+            source_block="OFFICIAL",
+            default_country="UK",
+            lang="en",
+        ),
+        FeedConfig(
+            name="BoE_Publications",
+            url="https://www.bankofengland.co.uk/rss/publications",
+            source_type="CENTRAL_BANK_OFFICIAL",
+            source_block="OFFICIAL",
+            default_country="UK",
+            lang="en",
+        ),
+        FeedConfig(
+            name="CBR_RU_Press",
+            url="https://www.cbr.ru/rss/RssPress",
+            source_type="CENTRAL_BANK_OFFICIAL",
+            source_block="OFFICIAL",
+            default_country="RU",
+            lang="ru",
+            note="Rusça akış İngilizce sürümden önce düşer.",
+        ),
+        FeedConfig(
+            name="CBR_EN_News",
+            url="https://www.cbr.ru/rss/EngRssNews",
+            source_type="CENTRAL_BANK_OFFICIAL",
+            source_block="OFFICIAL",
+            default_country="RU",
+            lang="en",
+        ),
+        FeedConfig(
+            name="CBR_EN_Press",
+            url="https://www.cbr.ru/rss/EngRssPress",
+            source_type="CENTRAL_BANK_OFFICIAL",
+            source_block="OFFICIAL",
+            default_country="RU",
+            lang="en",
+        ),
+        FeedConfig(
+            name="TCMB_Proxy_TR",
+            url=_gnews_rss('(site:tcmb.gov.tr OR "TCMB" OR "PPK" OR "faiz kararı") when:2d', "tr", "TR", "TR:tr"),
+            source_type="CENTRAL_BANK_OFFICIAL",
+            source_block="OFFICIAL",
+            default_country="TR",
+            lang="tr",
+            note="Resmi duyurular için opsiyonel doğrudan sayfa/EVDS 3 eklenebilir.",
+        ),
+        FeedConfig(
+            name="PBoC_China_Watch",
+            url=_gnews_rss('(site:pbc.gov.cn OR "PBOC" OR "People\'s Bank of China" OR "中国人民银行") when:2d', "en-US", "US", "US:en"),
+            source_type="CENTRAL_BANK_OFFICIAL",
+            source_block="OFFICIAL",
+            default_country="CN",
+            lang="zh",
+            note="PBoC sabit açık RSS sunmadığından haber/watcher filtresi kullanılır.",
+        ),
+        # --- Ülke İçi Güvenilir Kaynaklar (ABD / Çin / Rusya / İngiltere / TR) ---
+        FeedConfig(
+            name="US_BLS_BEA_Reuters",
+            url=_gnews_rss('(site:bls.gov OR site:bea.gov OR site:reuters.com) (CPI OR PPI OR PCE OR inflation OR Fed OR tariff OR stocks) when:2d'),
+            source_type="TIER1_WIRE_DOMESTIC",
+            source_block="WESTERN",
+            default_country="US",
+        ),
+        FeedConfig(
+            name="CN_NBS_Caixin",
+            url=_gnews_rss('(site:caixinglobal.com OR site:stats.gov.cn OR "Caixin" OR "NBS China") (inflation OR CPI OR yuan OR stimulus OR tariff OR PBOC) when:2d'),
+            source_type="TIER1_WIRE_DOMESTIC",
+            source_block="RU_CN",
+            default_country="CN",
+        ),
+        FeedConfig(
+            name="RU_Interfax_Kommersant",
+            url=_gnews_rss('(site:interfax.ru OR site:kommersant.ru) (инфляция OR ЦБ OR санкции OR рубль OR ставка OR война) when:2d', "ru", "RU", "RU:ru"),
+            source_type="TIER1_WIRE_DOMESTIC",
+            source_block="RU_CN",
+            default_country="RU",
+            lang="ru",
+        ),
+        FeedConfig(
+            name="UK_ONS_FT",
+            url=_gnews_rss('(site:ons.gov.uk OR site:ft.com) (UK inflation OR Bank of England OR gilt OR sterling OR FTSE) when:2d', "en-GB", "GB", "GB:en"),
+            source_type="TIER1_WIRE_DOMESTIC",
+            source_block="WESTERN",
+            default_country="UK",
+        ),
+        # --- TR Piyasa Medyası (Bloomberg HT, Bigpara, Harem Altın haberleri) ---
+        FeedConfig(
+            name="TR_Market_Media",
+            url=_gnews_rss('(site:bloomberght.com OR site:bigpara.hurriyet.com.tr OR "Harem Altın") (altın OR döviz OR dolar OR enflasyon OR BIST OR nota OR savaş) when:2d', "tr", "TR", "TR:tr"),
+            source_type="MARKET_DATA_FEED",
+            source_block="TR_MENA",
+            default_country="TR",
+            lang="tr",
+        ),
+        # --- Küresel Haber Ağları ---
+        FeedConfig(
+            name="BBC_World",
+            url="https://feeds.bbci.co.uk/news/world/rss.xml",
+            source_type="GLOBAL_MEDIA",
+            source_block="WESTERN",
+            default_country="UK",
+        ),
+        FeedConfig(
+            name="Al_Jazeera",
+            url="https://www.aljazeera.com/xml/rss/all.xml",
+            source_type="GLOBAL_MEDIA",
+            source_block="TR_MENA",
+            default_country="GLOBAL",
+        ),
+        FeedConfig(
+            name="CNN_Filter",
+            url=_gnews_rss('site:cnn.com (war OR inflation OR stocks OR Fed OR tariff OR sanctions OR downgrade OR embassy) when:2d'),
+            source_type="GLOBAL_MEDIA",
+            source_block="WESTERN",
+            default_country="US",
+            note="Klasik rss.cnn.com güncellenmeyi durdurduğu için Google News filtresi.",
+        ),
+        FeedConfig(
+            name="Fox_Filter",
+            url=_gnews_rss('site:foxnews.com (war OR inflation OR stocks OR Fed OR tariff OR sanctions OR downgrade) when:2d'),
+            source_type="GLOBAL_MEDIA",
+            source_block="WESTERN",
+            default_country="US",
+        ),
+        FeedConfig(
+            name="CNBC_Filter",
+            url=_gnews_rss('site:cnbc.com (Fed OR inflation OR stocks OR gold OR oil OR tariff OR yields OR China) when:2d'),
+            source_type="GLOBAL_MEDIA",
+            source_block="WESTERN",
+            default_country="US",
+        ),
+        # --- Devlet TV ve Resmi Ajanslar ---
+        FeedConfig(
+            name="TRT_Haber",
+            url="https://www.trthaber.com/sondakika.rss",
+            source_type="STATE_TV_AGENCY",
+            source_block="TR_MENA",
+            default_country="TR",
+            lang="tr",
+        ),
+        FeedConfig(
+            name="CGTN_World",
+            url="https://www.cgtn.com/subscribe/rss/section/world.xml",
+            source_type="STATE_TV_AGENCY",
+            source_block="RU_CN",
+            default_country="CN",
+        ),
+        FeedConfig(
+            name="CGTN_Business",
+            url="https://www.cgtn.com/subscribe/rss/section/business.xml",
+            source_type="STATE_TV_AGENCY",
+            source_block="RU_CN",
+            default_country="CN",
+        ),
+        FeedConfig(
+            name="TASS_RU",
+            url="https://tass.ru/rss/v2.xml",
+            source_type="STATE_TV_AGENCY",
+            source_block="RU_CN",
+            default_country="RU",
+            lang="ru",
+        ),
+        FeedConfig(
+            name="TASS_EN",
+            url="https://tass.com/rss/v2.xml",
+            source_type="STATE_TV_AGENCY",
+            source_block="RU_CN",
+            default_country="RU",
+        ),
+        FeedConfig(
+            name="RT_World",
+            url="https://www.rt.com/rss/",
+            source_type="STATE_TV_AGENCY",
+            source_block="RU_CN",
+            default_country="RU",
+        ),
+        FeedConfig(
+            name="RIA_RU",
+            url="https://ria.ru/export/rss2/index.xml",
+            source_type="STATE_TV_AGENCY",
+            source_block="RU_CN",
+            default_country="RU",
+            lang="ru",
+        ),
+        FeedConfig(
+            name="US_VOA_PBS",
+            url=_gnews_rss('(site:voanews.com OR site:pbs.org) (war OR sanctions OR diplomat OR inflation OR Fed OR China OR Russia) when:2d'),
+            source_type="STATE_TV_AGENCY",
+            source_block="WESTERN",
+            default_country="US",
+        ),
+    ]
+
+
+# =============================================================================
+# 4. SQLITE VERİTABANI KATMANI
+# =============================================================================
+
+class RiskStorage:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.conn = sqlite3.connect(str(db_path))
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS price_bars (
+                asset TEXT NOT NULL,
+                ts INTEGER NOT NULL,
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                source TEXT NOT NULL,
+                PRIMARY KEY (asset, ts)
+            );
+            CREATE INDEX IF NOT EXISTS idx_bars_asset_ts ON price_bars(asset, ts);
+
+            CREATE TABLE IF NOT EXISTS news_events (
+                cluster_id TEXT PRIMARY KEY,
+                first_ts INTEGER NOT NULL,
+                last_ts INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                severity REAL NOT NULL,
+                countries_json TEXT NOT NULL,
+                blocks_json TEXT NOT NULL,
+                types_json TEXT NOT NULL,
+                sources_json TEXT NOT NULL,
+                headline TEXT NOT NULL,
+                urls_json TEXT NOT NULL,
+                unverified_bias INTEGER NOT NULL,
+                vec_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_news_last_ts ON news_events(last_ts);
+
+            CREATE TABLE IF NOT EXISTS feed_cache (
+                name TEXT PRIMARY KEY,
+                etag TEXT,
+                last_modified TEXT,
+                status TEXT NOT NULL,
+                last_checked INTEGER NOT NULL,
+                item_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS risk_snapshots (
+                asset TEXT NOT NULL,
+                ts INTEGER NOT NULL,
+                risk_score REAL NOT NULL,
+                level TEXT NOT NULL,
+                tech_score REAL NOT NULL,
+                event_score REAL NOT NULL,
+                div_score REAL NOT NULL,
+                metrics_json TEXT NOT NULL,
+                PRIMARY KEY (asset, ts)
+            );
+            """
+        )
+        self.conn.commit()
+
+    def upsert_bars(self, asset: str, bars: Sequence[PriceBar]) -> None:
+        rows = [
+            (asset, int(b.ts.timestamp()), b.open, b.high, b.low, b.close, b.source)
+            for b in bars
+        ]
+        if not rows:
+            return
+        self.conn.executemany(
+            """
+            INSERT OR REPLACE INTO price_bars (asset, ts, open, high, low, close, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        self.conn.commit()
+
+    def load_bars_since(self, asset: str, since_ts: datetime) -> List[PriceBar]:
+        cur = self.conn.execute(
+            """
+            SELECT ts, open, high, low, close, source
+            FROM price_bars
+            WHERE asset = ? AND ts >= ?
+            ORDER BY ts ASC
+            """,
+            (asset, int(since_ts.timestamp())),
+        )
+        return [
+            PriceBar(
+                ts=datetime.fromtimestamp(r["ts"], tz=timezone.utc),
+                open=r["open"],
+                high=r["high"],
+                low=r["low"],
+                close=r["close"],
+                source=r["source"],
+            )
+            for r in cur.fetchall()
+        ]
+
+    def load_feed_cache(self, name: str) -> Tuple[Optional[str], Optional[str]]:
+        row = self.conn.execute(
+            "SELECT etag, last_modified FROM feed_cache WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if not row:
+            return None, None
+        return row["etag"], row["last_modified"]
+
+    def save_feed_cache(
+        self,
+        name: str,
+        etag: Optional[str],
+        last_modified: Optional[str],
+        status: str,
+        item_count: int,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO feed_cache
+                (name, etag, last_modified, status, last_checked, item_count)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (name, etag, last_modified, status, int(time.time()), item_count),
+        )
+        self.conn.commit()
+
+    def load_feed_health(self) -> List[dict]:
+        rows = self.conn.execute(
+            "SELECT name, status, last_checked, item_count FROM feed_cache ORDER BY name ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def load_events_since(self, since_ts: datetime) -> List[NewsEvent]:
+        rows = self.conn.execute(
+            "SELECT * FROM news_events WHERE last_ts >= ? ORDER BY last_ts DESC",
+            (int(since_ts.timestamp()),),
+        ).fetchall()
+        out: List[NewsEvent] = []
+        for r in rows:
+            out.append(
+                NewsEvent(
+                    cluster_id=r["cluster_id"],
+                    first_ts=datetime.fromtimestamp(r["first_ts"], tz=timezone.utc),
+                    last_ts=datetime.fromtimestamp(r["last_ts"], tz=timezone.utc),
+                    category=r["category"],
+                    direction=r["direction"],
+                    severity=r["severity"],
+                    countries=json.loads(r["countries_json"]),
+                    source_blocks=json.loads(r["blocks_json"]),
+                    source_types=json.loads(r["types_json"]),
+                    sources=json.loads(r["sources_json"]),
+                    headline=r["headline"],
+                    urls=json.loads(r["urls_json"]),
+                    unverified_bias=bool(r["unverified_bias"]),
+                    lexical_vec=json.loads(r["vec_json"]),
+                )
+            )
+        return out
+
+    def save_events(self, events: Sequence[NewsEvent]) -> None:
+        rows = [
+            (
+                ev.cluster_id,
+                int(ev.first_ts.timestamp()),
+                int(ev.last_ts.timestamp()),
+                ev.category,
+                ev.direction,
+                ev.severity,
+                json.dumps(ev.countries, ensure_ascii=False),
+                json.dumps(ev.source_blocks, ensure_ascii=False),
+                json.dumps(ev.source_types, ensure_ascii=False),
+                json.dumps(ev.sources, ensure_ascii=False),
+                ev.headline,
+                json.dumps(ev.urls, ensure_ascii=False),
+                int(ev.unverified_bias),
+                json.dumps(ev.lexical_vec, ensure_ascii=False),
+            )
+            for ev in events
+        ]
+        if not rows:
+            return
+        self.conn.executemany(
+            """
+            INSERT OR REPLACE INTO news_events (
+                cluster_id, first_ts, last_ts, category, direction, severity,
+                countries_json, blocks_json, types_json, sources_json,
+                headline, urls_json, unverified_bias, vec_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        self.conn.commit()
+
+    def save_snapshot(self, asset: str, ts: datetime, result: dict) -> None:
+        comp = result["components"]
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO risk_snapshots
+                (asset, ts, risk_score, level, tech_score, event_score, div_score, metrics_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                asset,
+                int(ts.timestamp()),
+                result["risk_score"],
+                result["level"],
+                comp["technical"],
+                comp["news_event"],
+                comp["spread_divergence"],
+                json.dumps(result["metrics"], ensure_ascii=False),
+            ),
+        )
+        self.conn.commit()
+
+    def prune_old(self, keep_days: int = 14) -> None:
+        cutoff = int((datetime.now(timezone.utc) - timedelta(days=keep_days)).timestamp())
+        self.conn.execute(
+            "DELETE FROM price_bars WHERE ts < ?", (cutoff,)
+        )
+        self.conn.execute(
+            "DELETE FROM news_events WHERE last_ts < ?", (cutoff,)
+        )
+        self.conn.execute(
+            "DELETE FROM risk_snapshots WHERE ts < ?", (cutoff,)
+        )
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+# =============================================================================
+# 5. HTTP YARDIMCISI (HTTPX + STDLIB URLLIB GERİ DÖNÜŞÜ)
+# =============================================================================
+
+@dataclass
+class HttpResp:
+    status: int
+    content: bytes
+    headers: Dict[str, str]
+
+
+class AsyncHttpFetcher:
+    def __init__(self, timeout_sec: float = 12.0, concurrency: int = 8) -> None:
+        self.timeout_sec = timeout_sec
+        self.sem = asyncio.Semaphore(concurrency)
+        self._client = None
+
+    async def __aenter__(self) -> "AsyncHttpFetcher":
+        if HAS_HTTPX:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout_sec,
+                follow_redirects=True,
+                headers={"User-Agent": DEFAULT_UA},
+            )
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+
+    def _urllib_get(self, url: str, headers: Dict[str, str]) -> HttpResp:
+        req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_UA, **headers})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return HttpResp(status=resp.status, content=resp.read(), headers=hdrs)
+        except urllib.error.HTTPError as e:
+            hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+            return HttpResp(status=e.code, content=e.read() or b"", headers=hdrs)
+
+    async def get(self, url: str, headers: Optional[Dict[str, str]] = None) -> HttpResp:
+        req_headers = headers or {}
+        async with self.sem:
+            if self._client is not None:
+                resp = await self._client.get(url, headers=req_headers)
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return HttpResp(status=resp.status_code, content=resp.content, headers=hdrs)
+            return await asyncio.to_thread(self._urllib_get, url, req_headers)
+
+
+def decode_bytes(raw: bytes, content_type: str = "") -> str:
+    candidates: List[str] = []
+    m_ct = re.search(r"charset=([a-zA-Z0-9_\-]+)", content_type, flags=re.IGNORECASE)
+    if m_ct:
+        candidates.append(m_ct.group(1))
+    m_xml = re.search(rb"""encoding=["']([a-zA-Z0-9_\-]+)["']""", raw, flags=re.IGNORECASE)
+    if m_xml:
+        candidates.append(m_xml.group(1).decode("ascii", errors="ignore"))
+    candidates.extend(["utf-8", "iso-8859-9", "windows-1254", "latin-1"])
+    for c in candidates:
+        try:
+            return raw.decode(c)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
